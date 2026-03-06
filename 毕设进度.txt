@@ -1,0 +1,212 @@
+已完成的里程碑
+
+✅ 你从 0 重建了一个新工程（旧文件/旧 conda 环境都删了，完全新结构）。
+
+✅ Docker 镜像 tar 已成功 docker load：
+
+Loaded image: my-postgres-pgvector:v2
+
+✅ pgvector 扩展已验证可用（psql 返回 vector）。
+
+✅ 依赖环境修复完成：
+
+transformers OK
+
+torch 是 CPU 版：torch 2.10.0+cpu cuda False
+
+huggingface-hub 从 1.x 降到 0.36.2 解决与 transformers 4.57.6 冲突
+
+✅ 解决 Python 包路径问题（ModuleNotFoundError: infra/chains）：
+
+给目录加 __init__.py
+
+用 python -m scripts.init_db / python -m scripts.build_index 方式运行
+
+✅ 数据库建表成功（自动探测维度）：
+
+text_dim=768, image_dim=512, index=hnsw
+
+✅ CSV 入库+建边成功：
+
+loaded 18 location records
+
+inserted text nodes for 18 labels
+
+inserted image nodes for 9 labels
+
+created edges: 86
+
+冻结的系统选择（我们已经定下的默认方案）
+
+输入：文字提问 / 图片提问 / 图文混合都支持（UI 已规划为 Streamlit：text_area + file_uploader）。
+
+输出模式：三选一
+
+仅文字（text）
+
+仅图片（image）
+
+图文并茂（both）
+
+检索策略：
+
+文本 → 文本 embedding 检索 text nodes → 扩展 edges 找 image nodes
+
+图片 → CLIP embedding 检索 image nodes → 反向扩展 edges 找 text nodes
+
+可选 caption 融合（图片→caption→文本 embedding→再检索）
+
+存储结构简化：nodes + edges（两张主表）
+
+nodes 同表存 text/image，分别有 embedding_text / embedding_image
+
+edges 存 text-image 关联边
+
+历史记录：暂时只做进程内 TTL 缓存（不做重 query_history 表）
+
+关键实现细节（容易忘、但决定能不能跑）
+
+pgvector + asyncpg 的“list 不能直接传”问题已修复：
+
+必须把 embedding list 转成字符串 "[...]"，SQL 参数加 ::vector
+
+你已经在 infra/db/vector_store.py 里实现 _to_vector_str() 并在 insert/search 中使用
+
+脚本运行方式（避免 import 问题）：
+
+✅ 用 python -m scripts.init_db
+
+✅ 用 python -m scripts.build_index
+
+streamlit 建议用 python -m streamlit run app/streamlit_app.py 或在 app 顶部加 sys.path “保险丝”
+
+你现在看到的“总是不确定”现象：可能原因清单
+
+你在 UI 中问“主图书馆怎么走？”得到“不确定”，核心原因通常是：
+
+召回证据不足 / text_hits 太低
+
+阈值过高（默认 threshold_text=0.35 可能偏高）
+
+问法与 label 不一致（主图书馆 vs 图书馆；数据 label 可能只有“图书馆”）
+
+prompt 过于保守（我们要求“不要编造”，模型在证据不足时倾向拒答）
+
+我建议下次先看 UI 调试区的 text_hits / image_hits / caption_text_hits 和 evidence 内容，再决定是调阈值、改关键词归一、还是改 prompt。
+
+已踩坑记录（以后别再踩）
+
+huggingface-hub 版本冲突
+
+transformers 4.57.6 要求 huggingface-hub < 1.0
+
+你已降到 0.36.2 正常
+
+init_db dummy 图导致 CLIP processor 报错
+
+1×1 图会造成通道维度歧义
+
+修复：dummy 改 224×224；processor 明确 input_data_format="channels_last"
+
+网络访问 huggingface 超时
+
+一开始 CLIP 下载卡死；后来你这次能下载并成功跑通
+
+未来仍可能复发（建议做离线缓存/或 local_files_only）
+
+streamlit 找不到 chains
+
+不是 _init_.py，正确是 __init__.py
+
+关键是启动路径：用 python -m streamlit ... 或 PYTHONPATH 或 sys.path 插入 ROOT
+
+未来最可能出问题的地方（重点标记）
+⚠️ 1) Hugging Face 网络/模型缓存不稳定
+
+症状：CLIP 再次加载超时、卡住、下载失败。
+建议：未来准备一套“离线模式”：
+
+预下载模型到本地 cache
+
+设置 HF_HOME 指向 cache
+
+或在 from_pretrained(..., local_files_only=True) 做兜底
+
+⚠️ 2) 图片节点只有 9 个 label，有些地点永远不会返回图片
+
+症状：输出模式 image/both 时“没图”。
+原因：campus_image.csv 路径不全或部分图片文件缺失。
+建议：补齐图片路径与文件；或 build_index 增加“路径自动搜索”（data/images 等）。
+
+⚠️ 3) 证据召回少导致“不确定”
+
+症状：LLM 总说不确定。
+原因：阈值/TopK/关键词不匹配。
+建议：下次优先做两件事：
+
+threshold_text 降到 0.15 左右，TopK 增到 8
+
+关键词归一化（主图书馆→图书馆等）
+
+⚠️ 4) pgvector 参数传递方式
+
+你现在采用字符串 "[...]"::vector 的方式，能用但有潜在坑：
+
+embedding 里出现 nan/inf 会插入失败
+
+建议以后在 _to_vector_str 里做 isfinite 清洗
+
+⚠️ 5) CPU-only CLIP 性能
+
+你现在 torch CPU，CLIP 编码会慢：
+
+数据入库 build_index 慢
+
+图片提问时响应慢
+建议：演示时减少 top_k；未来如需要速度再考虑 GPU torch。
+
+⚠️ 6) “caption 融合”目前是占位逻辑
+
+当前 caption 生成用的是 llm.generate 的占位提示，不是真正 VLM 对图片内容生成 caption。未来若要论文效果更强：
+
+接入真正 VLM（例如 llava / qwen-vl / internvl 等）
+
+caption → 文本检索会更靠谱
+
+关键命令备忘（下次直接用）
+
+导入 pgvector 镜像：
+
+docker load -i my-postgres-pgvector.tar
+
+起容器：
+
+docker run --name campus-pg -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=campus_guide -p 5432:5432 -d my-postgres-pgvector:v2
+
+验证 pgvector：
+
+docker exec -it campus-pg psql -U postgres -d campus_guide -c "CREATE EXTENSION IF NOT EXISTS vector;"
+
+建表：
+
+python -m scripts.init_db
+
+入库：
+
+python -m scripts.build_index
+
+启 UI：
+
+python -m streamlit run app/streamlit_app.py
+
+下次对话我建议你带来的信息（能立刻加速定位）
+
+UI 调试区一次请求的：
+
+text_hits / image_hits / caption_text_hits
+
+evidence 前两条的 content（文本证据）
+
+你问的地点名（是否与 CSV label 一致）
+
+你希望默认输出模式是什么（text / both）
