@@ -1,310 +1,289 @@
-# infra/db/vector_store.py
+# 另一个核心文件。
+
+# 它只负责对 nodes 表做操作，比如：
+
+# （一）create_table_if_not_exists  
+# （二）upsert_node  
+# （三）search_similar  
+# （四）delete_all
+
+# 它不负责图片读取，不负责 CSV 解析，不负责前端返回格式。
+
 from __future__ import annotations
 
+from typing import Any, Dict, List, Optional
+
 import asyncpg
-import json
-import logging
-import os
-from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Literal
 
-logger = logging.getLogger(__name__)
+from config.settings import settings
+from domain.models import Node, SearchResult
+from infra.db.postgres import get_pool
 
-
-@dataclass
-class NodeRow:
-    id: str
-    type: Literal["text", "image"]
-    label: str
-    content: str
-    uri: Optional[str]
-    metadata: Dict[str, Any]
-    score: float
-
-def _to_vector_str(vec: List[float]) -> str:
-    # pgvector 接受格式："[0.1,0.2,...]"
-    # 用 repr/format 都行，这里用高精度但不过分膨胀
-    return "[" + ",".join(f"{float(x):.8f}" for x in vec) + "]"
 
 class VectorStore:
-    """
-    nodes + edges 两表：
-      - nodes: 统一承载 text/image 节点
-      - edges: 显式文本-图像关联边（text-image）
+    def __init__(self):
+        self.embedding_dim = settings.EMBEDDING_DIM
 
-    维度自动探测：
-      - create_tables() 需要先知道 text_dim / image_dim
-      - 由脚本层先调用 detect_dims(text_dim, image_dim) 再 create_tables()
-    """
+    def _to_pgvector(self, embedding: List[float]) -> str:
+        if not isinstance(embedding, list):
+            raise TypeError(f"embedding 必须是 list[float]，实际是 {type(embedding)}")
 
-    def __init__(self, dsn: Optional[str] = None):
-        self.dsn = dsn or self._get_dsn()
-        self.pool: Optional[asyncpg.Pool] = None
+        if len(embedding) != self.embedding_dim:
+            raise ValueError(
+                f"embedding 维度错误，期望 {self.embedding_dim}，实际 {len(embedding)}"
+            )
 
-        self.text_dim: Optional[int] = None
-        self.image_dim: Optional[int] = None
+        try:
+            return "[" + ",".join(f"{float(x):.8f}" for x in embedding) + "]"
+        except Exception as e:
+            raise ValueError("embedding 无法转换为 pgvector 字符串") from e
 
-        self.index_type = os.getenv("VECTOR_INDEX_TYPE", "hnsw").lower()  # hnsw/ivfflat
+    @staticmethod
+    def _ensure_metadata_dict(metadata: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        if metadata is None:
+            return {}
+        if not isinstance(metadata, dict):
+            raise TypeError(f"metadata 必须是 dict，实际是 {type(metadata)}")
+        return metadata
 
-    def _get_dsn(self) -> str:
-        host = os.getenv("DB_HOST", "localhost")
-        port = os.getenv("DB_PORT", "5432")
-        user = os.getenv("DB_USER", "postgres")
-        pwd = os.getenv("DB_PASSWORD", "postgres")
-        name = os.getenv("DB_NAME", "campus_guide")
-        return f"postgresql://{user}:{pwd}@{host}:{port}/{name}"
-
-    async def connect(self, min_size: int = 2, max_size: int = 10) -> None:
-        if self.pool:
-            return
-        self.pool = await asyncpg.create_pool(
-            dsn=self.dsn,
-            min_size=int(os.getenv("DB_POOL_MIN", str(min_size))),
-            max_size=int(os.getenv("DB_POOL_MAX", str(max_size))),
-            command_timeout=float(os.getenv("DB_COMMAND_TIMEOUT_S", "60")),
+    @staticmethod
+    def _row_to_node(row: asyncpg.Record) -> Node:
+        metadata = row["metadata"] if isinstance(row["metadata"], dict) else {}
+        return Node(
+            id=str(row["id"]),
+            type=str(row["type"]),
+            label=str(row["label"]),
+            content=row["content"],
+            uri=row["uri"],
+            metadata=metadata,
+            embedding=None,
         )
 
-    async def close(self) -> None:
-        if self.pool:
-            await self.pool.close()
-        self.pool = None
+    @staticmethod
+    def _row_to_search_result(row: asyncpg.Record) -> SearchResult:
+        metadata = row["metadata"] if isinstance(row["metadata"], dict) else {}
+        return SearchResult(
+            id=str(row["id"]),
+            type=str(row["type"]),
+            label=str(row["label"]),
+            content=row["content"],
+            uri=row["uri"],
+            metadata=metadata,
+            score=float(row["score"]) if row["score"] is not None else 0.0,
+        )
 
-    def detect_dims(self, text_dim: int, image_dim: int) -> None:
-        if not isinstance(text_dim, int) or text_dim <= 0:
-            raise ValueError(f"invalid text_dim: {text_dim}")
-        if not isinstance(image_dim, int) or image_dim <= 0:
-            raise ValueError(f"invalid image_dim: {image_dim}")
-        self.text_dim = text_dim
-        self.image_dim = image_dim
+    async def create_nodes_table(self) -> None:
+        pool = await get_pool()
 
-    async def create_tables(self, drop_existing: bool = True) -> None:
-        if not self.pool:
-            raise RuntimeError("VectorStore not connected")
-        if not self.text_dim or not self.image_dim:
-            raise RuntimeError("dims not detected; call detect_dims(text_dim, image_dim) before create_tables()")
+        create_extension_sql = """
+        CREATE EXTENSION IF NOT EXISTS vector;
+        """
 
-        async with self.pool.acquire() as conn:
-            await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
-            await conn.execute("CREATE EXTENSION IF NOT EXISTS pgcrypto")
+        create_table_sql = f"""
+        CREATE TABLE IF NOT EXISTS nodes (
+            id TEXT PRIMARY KEY,
+            type TEXT NOT NULL CHECK (type IN ('text', 'image')),
+            label TEXT NOT NULL,
+            content TEXT,
+            uri TEXT,
+            metadata JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+            embedding vector({self.embedding_dim}),
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        );
+        """
 
-            if drop_existing:
-                await conn.execute("DROP TABLE IF EXISTS edges CASCADE")
-                await conn.execute("DROP TABLE IF EXISTS nodes CASCADE")
+        create_type_index_sql = """
+        CREATE INDEX IF NOT EXISTS idx_nodes_type ON nodes(type);
+        """
 
-            await conn.execute(f"""
-                CREATE TABLE IF NOT EXISTS nodes (
-                    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-                    type TEXT NOT NULL CHECK (type IN ('text','image')),
-                    label TEXT NOT NULL,
-                    content TEXT NOT NULL,
-                    uri TEXT,
-                    metadata JSONB NOT NULL DEFAULT '{{}}',
-                    embedding_text vector({self.text_dim}),
-                    embedding_image vector({self.image_dim}),
-                    created_at TIMESTAMPTZ DEFAULT NOW()
-                );
-            """)
+        create_vector_index_sql = """
+        CREATE INDEX IF NOT EXISTS idx_nodes_embedding_hnsw
+        ON nodes USING hnsw (embedding vector_cosine_ops);
+        """
 
-            await conn.execute("""
-                CREATE TABLE IF NOT EXISTS edges (
-                    src_id UUID NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-                    dst_id UUID NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-                    edge_type TEXT NOT NULL DEFAULT 'text-image',
-                    score FLOAT NOT NULL DEFAULT 0,
-                    created_at TIMESTAMPTZ DEFAULT NOW(),
-                    PRIMARY KEY (src_id, dst_id, edge_type)
-                );
-            """)
+        async with pool.acquire() as conn:
+            await conn.execute(create_extension_sql)
+            await conn.execute(create_table_sql)
+            await conn.execute(create_type_index_sql)
+            await conn.execute(create_vector_index_sql)
 
-            # 索引：向量索引 + 常规索引
-            if self.index_type == "ivfflat":
-                await conn.execute("""
-                    CREATE INDEX IF NOT EXISTS nodes_embedding_text_idx
-                    ON nodes USING ivfflat (embedding_text vector_cosine_ops)
-                    WITH (lists = 100);
-                """)
-                await conn.execute("""
-                    CREATE INDEX IF NOT EXISTS nodes_embedding_image_idx
-                    ON nodes USING ivfflat (embedding_image vector_cosine_ops)
-                    WITH (lists = 100);
-                """)
-            else:
-                await conn.execute("""
-                    CREATE INDEX IF NOT EXISTS nodes_embedding_text_idx
-                    ON nodes USING hnsw (embedding_text vector_cosine_ops)
-                    WITH (m = 16, ef_construction = 64);
-                """)
-                await conn.execute("""
-                    CREATE INDEX IF NOT EXISTS nodes_embedding_image_idx
-                    ON nodes USING hnsw (embedding_image vector_cosine_ops)
-                    WITH (m = 16, ef_construction = 64);
-                """)
+    async def clear_nodes(self) -> None:
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            await conn.execute("TRUNCATE TABLE nodes;")
 
-            await conn.execute("CREATE INDEX IF NOT EXISTS nodes_type_idx ON nodes(type)")
-            await conn.execute("CREATE INDEX IF NOT EXISTS nodes_label_idx ON nodes(label)")
-            await conn.execute("CREATE INDEX IF NOT EXISTS edges_dst_idx ON edges(dst_id)")
-            await conn.execute("CREATE INDEX IF NOT EXISTS edges_src_idx ON edges(src_id)")
+    async def count_nodes(self) -> int:
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            value = await conn.fetchval("SELECT COUNT(*) FROM nodes;")
+        return int(value)
 
-            logger.info(f"tables ready (text_dim={self.text_dim}, image_dim={self.image_dim}, index={self.index_type})")
+    async def delete_node(self, node_id: str) -> None:
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            await conn.execute("DELETE FROM nodes WHERE id = $1;", node_id)
 
-    async def insert_text_node(self, label: str, content: str, embedding_text: List[float], metadata: Optional[Dict[str, Any]] = None) -> str:
-        if not self.pool:
-            raise RuntimeError("VectorStore not connected")
-        if not embedding_text:
-            raise ValueError("empty embedding_text")
-        metadata = metadata or {}
-        async with self.pool.acquire() as conn:
+    async def get_node_by_id(self, node_id: str) -> Optional[Node]:
+        pool = await get_pool()
+        async with pool.acquire() as conn:
             row = await conn.fetchrow(
                 """
-                INSERT INTO nodes(type,label,content,metadata,embedding_text)
-                VALUES('text',$1,$2,$3,$4::vector)
-                RETURNING id
+                SELECT id, type, label, content, uri, metadata, created_at
+                FROM nodes
+                WHERE id = $1
+                LIMIT 1;
                 """,
-                label, content, json.dumps(metadata), _to_vector_str(embedding_text)
+                node_id,
             )
-            return str(row["id"])
 
-    async def insert_image_node(self, label: str, uri: str, caption: str, embedding_image: List[float], metadata: Optional[Dict[str, Any]] = None) -> str:
-        if not self.pool:
-            raise RuntimeError("VectorStore not connected")
-        if not embedding_image:
-            raise ValueError("empty embedding_image")
-        metadata = metadata or {}
-        async with self.pool.acquire() as conn:
-            row = await conn.fetchrow(
-                """
-                INSERT INTO nodes(type,label,content,uri,metadata,embedding_image)
-                VALUES('image',$1,$2,$3,$4,$5::vector)
-                RETURNING id
-                """,
-                label, caption, uri, json.dumps(metadata), _to_vector_str(embedding_image)
-            )
-            return str(row["id"])
+        if row is None:
+            return None
 
-    async def upsert_edge(self, src_id: str, dst_id: str, edge_type: str = "text-image", score: float = 0.0) -> None:
-        if not self.pool:
-            raise RuntimeError("VectorStore not connected")
-        async with self.pool.acquire() as conn:
+        return self._row_to_node(row)
+
+    async def upsert_node(
+        self,
+        *,
+        node_id: str,
+        node_type: str,
+        label: str,
+        content: Optional[str],
+        uri: Optional[str],
+        metadata: Optional[Dict[str, Any]],
+        embedding: List[float],
+    ) -> None:
+        if node_type not in ("text", "image"):
+            raise ValueError("node_type 只能是 'text' 或 'image'")
+
+        if not node_id:
+            raise ValueError("node_id 不能为空")
+
+        if not label:
+            raise ValueError("label 不能为空")
+
+        metadata = self._ensure_metadata_dict(metadata)
+        embedding_str = self._to_pgvector(embedding)
+
+        pool = await get_pool()
+        async with pool.acquire() as conn:
             await conn.execute(
                 """
-                INSERT INTO edges(src_id,dst_id,edge_type,score)
-                VALUES($1,$2,$3,$4)
-                ON CONFLICT (src_id,dst_id,edge_type)
-                DO UPDATE SET score = EXCLUDED.score
+                INSERT INTO nodes (
+                    id, type, label, content, uri, metadata, embedding
+                )
+                VALUES (
+                    $1, $2, $3, $4, $5, $6, $7::vector
+                )
+                ON CONFLICT (id) DO UPDATE SET
+                    type = EXCLUDED.type,
+                    label = EXCLUDED.label,
+                    content = EXCLUDED.content,
+                    uri = EXCLUDED.uri,
+                    metadata = EXCLUDED.metadata,
+                    embedding = EXCLUDED.embedding;
                 """,
-                src_id, dst_id, edge_type, score
+                node_id,
+                node_type,
+                label,
+                content,
+                uri,
+                metadata,
+                embedding_str,
             )
 
-    async def search_text(self, query_embedding: List[float], top_k: int, threshold: float, type_filter: Optional[str] = "text") -> List[NodeRow]:
-        if not self.pool:
-            raise RuntimeError("VectorStore not connected")
-        if not query_embedding:
-            return []
-        where = "embedding_text IS NOT NULL"
-        if type_filter:
-            where += " AND type = $4"
-        sql = f"""
-            SELECT id, type, label, content, uri, metadata,
-                   1 - (embedding_text <=> $1::vector) AS score
-            FROM nodes
-            WHERE {where}
-              AND (1 - (embedding_text <=> $1::vector)) >= $3
-            ORDER BY embedding_text <=> $1::vector
-            LIMIT $2
+    async def batch_upsert_nodes(self, nodes: List[Node]) -> None:
+        if not nodes:
+            return
+
+        pool = await get_pool()
+        rows = []
+
+        for node in nodes:
+            if node.embedding is None:
+                raise ValueError(f"节点 {node.id} 的 embedding 不能为空")
+
+            metadata = self._ensure_metadata_dict(node.metadata)
+            embedding_str = self._to_pgvector(node.embedding)
+
+            rows.append(
+                (
+                    node.id,
+                    node.type,
+                    node.label,
+                    node.content,
+                    node.uri,
+                    metadata,
+                    embedding_str,
+                )
+            )
+
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.executemany(
+                    """
+                    INSERT INTO nodes (
+                        id, type, label, content, uri, metadata, embedding
+                    )
+                    VALUES (
+                        $1, $2, $3, $4, $5, $6, $7::vector
+                    )
+                    ON CONFLICT (id) DO UPDATE SET
+                        type = EXCLUDED.type,
+                        label = EXCLUDED.label,
+                        content = EXCLUDED.content,
+                        uri = EXCLUDED.uri,
+                        metadata = EXCLUDED.metadata,
+                        embedding = EXCLUDED.embedding;
+                    """,
+                    rows,
+                )
+
+    async def search_similar(
+        self,
+        query_embedding: List[float],
+        top_k: int = 5,
+        node_type: Optional[str] = None,
+        score_threshold: Optional[float] = None,
+    ) -> List[SearchResult]:
+        if top_k <= 0:
+            raise ValueError("top_k 必须大于 0")
+
+        if node_type is not None and node_type not in ("text", "image"):
+            raise ValueError("node_type 只能是 None、'text' 或 'image'")
+
+        query_vector = self._to_pgvector(query_embedding)
+
+        sql = """
+        SELECT
+            id,
+            type,
+            label,
+            content,
+            uri,
+            metadata,
+            1 - (embedding <=> $1::vector) AS score
+        FROM nodes
+        WHERE embedding IS NOT NULL
         """
-        async with self.pool.acquire() as conn:
-            rows = await conn.fetch(sql, _to_vector_str(query_embedding), top_k, threshold, type_filter)
-        return [NodeRow(
-            id=str(r["id"]),
-            type=r["type"],
-            label=r["label"],
-            content=r["content"],
-            uri=r["uri"],
-            metadata=dict(r["metadata"] or {}),
-            score=float(r["score"] or 0.0)
-        ) for r in rows]
+        params: List[Any] = [query_vector]
 
-    async def search_image(self, query_embedding: List[float], top_k: int, threshold: float, type_filter: Optional[str] = "image") -> List[NodeRow]:
-        if not self.pool:
-            raise RuntimeError("VectorStore not connected")
-        if not query_embedding:
-            return []
-        where = "embedding_image IS NOT NULL"
-        if type_filter:
-            where += " AND type = $4"
-        sql = f"""
-            SELECT id, type, label, content, uri, metadata,
-                   1 - (embedding_image <=> $1::vector) AS score
-            FROM nodes
-            WHERE {where}
-              AND (1 - (embedding_image <=> $1::vector)) >= $3
-            ORDER BY embedding_image <=> $1::vector
-            LIMIT $2
+        if node_type is not None:
+            sql += f" AND type = ${len(params) + 1}"
+            params.append(node_type)
+
+        if score_threshold is not None:
+            sql += f" AND (1 - (embedding <=> $1::vector)) >= ${len(params) + 1}"
+            params.append(float(score_threshold))
+
+        sql += """
+        ORDER BY embedding <=> $1::vector
         """
-        async with self.pool.acquire() as conn:
-            rows = await conn.fetch(sql, _to_vector_str(query_embedding), top_k, threshold, type_filter)
-        return [NodeRow(
-            id=str(r["id"]),
-            type=r["type"],
-            label=r["label"],
-            content=r["content"],
-            uri=r["uri"],
-            metadata=dict(r["metadata"] or {}),
-            score=float(r["score"] or 0.0)
-        ) for r in rows]
+        sql += f" LIMIT ${len(params) + 1}"
+        params.append(top_k)
 
-    async def expand_to_images(self, text_node_ids: List[str], top_k_per_text: int = 2) -> List[NodeRow]:
-        if not self.pool or not text_node_ids:
-            return []
-        limit = max(1, top_k_per_text * len(text_node_ids))
-        async with self.pool.acquire() as conn:
-            rows = await conn.fetch(
-                """
-                SELECT n.id, n.type, n.label, n.content, n.uri, n.metadata, e.score
-                FROM edges e
-                JOIN nodes n ON n.id = e.dst_id
-                WHERE e.src_id = ANY($1::uuid[])
-                  AND n.type = 'image'
-                  AND e.edge_type = 'text-image'
-                ORDER BY e.score DESC
-                LIMIT $2
-                """,
-                text_node_ids, limit
-            )
-        return [NodeRow(
-            id=str(r["id"]),
-            type=r["type"],
-            label=r["label"],
-            content=r["content"],
-            uri=r["uri"],
-            metadata=dict(r["metadata"] or {}),
-            score=float(r["score"] or 0.0)
-        ) for r in rows]
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(sql, *params)
 
-    async def expand_to_texts(self, image_node_ids: List[str], top_k_per_image: int = 2) -> List[NodeRow]:
-        if not self.pool or not image_node_ids:
-            return []
-        limit = max(1, top_k_per_image * len(image_node_ids))
-        async with self.pool.acquire() as conn:
-            rows = await conn.fetch(
-                """
-                SELECT n.id, n.type, n.label, n.content, n.uri, n.metadata, e.score
-                FROM edges e
-                JOIN nodes n ON n.id = e.src_id
-                WHERE e.dst_id = ANY($1::uuid[])
-                  AND n.type = 'text'
-                  AND e.edge_type = 'text-image'
-                ORDER BY e.score DESC
-                LIMIT $2
-                """,
-                image_node_ids, limit
-            )
-        return [NodeRow(
-            id=str(r["id"]),
-            type=r["type"],
-            label=r["label"],
-            content=r["content"],
-            uri=r["uri"],
-            metadata=dict(r["metadata"] or {}),
-            score=float(r["score"] or 0.0)
-        ) for r in rows]
+        return [self._row_to_search_result(row) for row in rows]
+

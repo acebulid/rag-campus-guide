@@ -1,154 +1,164 @@
-# scripts/build_index.py
-from __future__ import annotations
+# 只负责批量导入数据。
+
+# 流程应该是：
+
+# 读取数据  
+# 调用 embedder  
+# 调用 vector_store.upsert_node  
+# 完成索引构建
+
+# （一）连数据库
+# （二）确保表存在
+# （三）调用 build_dataset() 取到文本和图片
+# （四）调用 ClipEmbedder 生成 embedding
+# （五）调用 VectorStore 把节点写入 nodes 表
+
+
+# init_db.py 是负责初始化数据库的，建表和建索引，但不导入数据，确保数据库环境 OK
+# build_dataset.py 的测试脚本，确保原始数据能读出来
+# build_index.py 把数据真正编码并入库
 
 import asyncio
-import logging
-import os
-from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import List
 
-from ingest.csv_ingest import load_locations_from_csv
+from domain.models import Node
+from infra.db.postgres import init_pool, close_pool
 from infra.db.vector_store import VectorStore
-from infra.llm.ollama_client import OllamaClient
 from infra.vision.clip_embedder import ClipEmbedder
-
-logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
-logger = logging.getLogger(__name__)
+from ingest.build_dataset import build_dataset
 
 
 async def main():
-    # 0) 读取CSV
-    records = load_locations_from_csv(
-        campus_text_csv=os.getenv("CAMPUS_TEXT_CSV", "campus_text.csv"),
-        campus_detail_csv=os.getenv("CAMPUS_DETAIL_CSV", "campus_detail.csv"),
-        campus_image_csv=os.getenv("CAMPUS_IMAGE_CSV", "campus_image.csv"),
-    )
-    if not records:
-        raise RuntimeError("no records loaded from csv; place campus_*.csv in project root or data/")
+    print("========== 开始构建索引 ==========")
 
-    logger.info(f"loaded {len(records)} location records")
-
-    # 1) 初始化客户端
-    llm = OllamaClient()
-    clip = ClipEmbedder()
+    # 一、初始化
+    await init_pool()
     store = VectorStore()
-    await store.connect()
+    embedder = ClipEmbedder()
 
-    # 2) 探测维度并设置（必须与 init_db 一致）
-    text_dim = len(await llm.embed_text("dimension_probe"))
-    img_dim = len(clip.embed_image_bytes(_dummy_png_bytes()))
-    store.detect_dims(text_dim=text_dim, image_dim=img_dim)
+    await store.create_nodes_table()
 
-    # 3) 插入节点 + 建边
-    text_nodes_by_label: Dict[str, List[str]] = {}
-    image_nodes_by_label: Dict[str, List[str]] = {}
+    # 二、读取数据
+    data = build_dataset()
+    texts = data["texts"]
+    images = data["images"]
 
-    # 3.1 text nodes
-    for rec in records:
-        label = rec.label.strip()
-        if not label:
-            continue
+    print(f"\n读取数据完成：文本 {len(texts)} 条，图片 {len(images)} 条")
 
-        ids: List[str] = []
-        if rec.simple:
-            content = f"地点：{label}\n简介：{rec.simple}"
-            emb = await llm.embed_text(content)
-            if emb:
-                nid = await store.insert_text_node(
-                    label=label,
-                    content=content,
-                    embedding_text=emb,
-                    metadata={"field": "simple", "source": "campus_text.csv"},
-                )
-                ids.append(nid)
+    nodes: List[Node] = []
 
-        if rec.detail:
-            content = f"地点：{label}\n详情：{rec.detail}"
-            emb = await llm.embed_text(content)
-            if emb:
-                nid = await store.insert_text_node(
-                    label=label,
-                    content=content,
-                    embedding_text=emb,
-                    metadata={"field": "detail", "source": "campus_detail.csv"},
-                )
-                ids.append(nid)
+    # =========================
+    # 三、文本编码
+    # =========================
+    print("\n========== 开始编码文本 ==========")
 
-        if ids:
-            text_nodes_by_label[label] = ids
+    for i, item in enumerate(texts, start=1):
+        emb = embedder.embed_text(item.content)
 
-    logger.info(f"inserted text nodes for {len(text_nodes_by_label)} labels")
+        # ===== DEBUG 1：检查 embedding =====
+        if i <= 2:
+            print(f"\n[DEBUG 文本 {i}]")
+            print("id:", item.id)
+            print("label:", item.label)
+            print("embedding 类型:", type(emb))
+            print("embedding 长度:", len(emb))
+            print("前5维:", emb[:5])
+            print("元素类型:", type(emb[0]))
 
-    # 3.2 image nodes
-    for rec in records:
-        label = rec.label.strip()
-        if not label or not rec.images:
-            continue
+        # ===== 强校验 =====
+        if not isinstance(emb, list):
+            raise TypeError(f"文本 embedding 不是 list，而是 {type(emb)}")
 
-        img_ids: List[str] = []
-        for img_path in rec.images:
-            img_path = img_path.strip()
-            if not img_path:
-                continue
+        if len(emb) != 512:
+            raise ValueError(f"文本 embedding 维度错误: {len(emb)}")
 
-            # 支持相对路径：优先原路径，其次 data/
-            p = Path(img_path)
-            if not p.exists():
-                alt = Path("data") / img_path
-                p = alt if alt.exists() else p
+        node = Node(
+            id=f"text-{item.id}",
+            type="text",
+            label=item.label,
+            content=item.content,
+            uri=None,
+            metadata=item.metadata,
+            embedding=emb,
+        )
 
-            # 先允许不存在：当作“证据指针”写库；如果存在再算 embedding
-            if p.exists():
-                b = p.read_bytes()
-                emb_img = clip.embed_image_bytes(b)
-            else:
-                # 没有真实图片文件也能跑：用占位向量会让“以图搜图”失效，所以这里直接跳过
-                logger.warning(f"image file not found, skip embedding & insert: {img_path}")
-                continue
+        nodes.append(node)
 
-            # caption 先占位：后续可用 VLM 生成
-            caption = f"{label} 的相关图片（用于校园导览证据）"
+        if i % 5 == 0 or i == len(texts):
+            print(f"文本已编码 {i}/{len(texts)}")
 
-            nid = await store.insert_image_node(
-                label=label,
-                uri=str(p),
-                caption=caption,
-                embedding_image=emb_img,
-                metadata={"source": "campus_image.csv"},
-            )
-            img_ids.append(nid)
+    # =========================
+    # 四、图片编码
+    # =========================
+    print("\n========== 开始编码图片 ==========")
 
-        if img_ids:
-            image_nodes_by_label[label] = img_ids
+    for i, item in enumerate(images, start=1):
+        emb = embedder.embed_image_path(item.uri)
 
-    logger.info(f"inserted image nodes for {len(image_nodes_by_label)} labels")
+        # ===== DEBUG 2：检查 embedding =====
+        if i <= 2:
+            print(f"\n[DEBUG 图片 {i}]")
+            print("id:", item.id)
+            print("label:", item.label)
+            print("uri:", item.uri)
+            print("embedding 类型:", type(emb))
+            print("embedding 长度:", len(emb))
+            print("前5维:", emb[:5])
+            print("元素类型:", type(emb[0]))
 
-    # 3.3 edges：同 label 的 text ↔ image 全连
-    edge_count = 0
-    for label, t_ids in text_nodes_by_label.items():
-        i_ids = image_nodes_by_label.get(label, [])
-        if not i_ids:
-            continue
-        for tid in t_ids:
-            for iid in i_ids:
-                await store.upsert_edge(src_id=tid, dst_id=iid, edge_type="text-image", score=1.0)
-                edge_count += 1
+        # ===== 强校验 =====
+        if not isinstance(emb, list):
+            raise TypeError(f"图片 embedding 不是 list，而是 {type(emb)}")
 
-    logger.info(f"created edges: {edge_count}")
+        if len(emb) != 512:
+            raise ValueError(f"图片 embedding 维度错误: {len(emb)}")
 
-    await store.close()
-    logger.info("build_index done")
+        node = Node(
+            id=f"image-{item.id}",
+            type="image",
+            label=item.label,
+            content=item.content,
+            uri=item.uri,
+            metadata=item.metadata,
+            embedding=emb,
+        )
 
+        nodes.append(node)
 
-def _dummy_png_bytes() -> bytes:
-    from PIL import Image
-    import io
+        if i % 10 == 0 or i == len(images):
+            print(f"图片已编码 {i}/{len(images)}")
 
-    img = Image.new("RGB", (224,224), color=(255, 255, 255))
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    return buf.getvalue()
+    # =========================
+    # 五、入库前总检查
+    # =========================
+    print("\n========== 入库前检查 ==========")
+    print("总节点数:", len(nodes))
+
+    # 随机抽2个看看结构
+    for i in range(min(2, len(nodes))):
+        n = nodes[i]
+        print(f"\n[DEBUG Node {i}]")
+        print("id:", n.id)
+        print("type:", n.type)
+        print("label:", n.label)
+        print("embedding 长度:", len(n.embedding))
+
+    # =========================
+    # 六、入库
+    # =========================
+    print("\n========== 开始写入数据库 ==========")
+
+    await store.clear_nodes()
+    await store.batch_upsert_nodes(nodes)
+
+    total = await store.count_nodes()
+    print(f"\n索引构建完成，数据库节点数: {total}")
+
+    await close_pool()
+    print("数据库连接已关闭")
 
 
 if __name__ == "__main__":
     asyncio.run(main())
+
+

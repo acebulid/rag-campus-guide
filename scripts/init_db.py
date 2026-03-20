@@ -1,59 +1,34 @@
-# scripts/init_db.py
-from __future__ import annotations
+# （一）连数据库
+# （二）创建 nodes 表
+# （三）创建索引
+# （四）确认数据库准备好了
+
+# （一）不读 CSV
+# （二）不编码文本或图片
+# （三）不写入具体业务数据
+# （四）不做检索测试
+
+# 所以它跑完以后，数据库里可以还是 0 条数据，这很正常
 
 import asyncio
-import logging
-import os
 
+from infra.db.postgres import init_pool, close_pool
 from infra.db.vector_store import VectorStore
-from infra.llm.ollama_client import OllamaClient
-from infra.vision.clip_embedder import ClipEmbedder
-
-logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
-logger = logging.getLogger(__name__)
 
 
 async def main():
-    # 1) 初始化客户端
-    llm = OllamaClient()
-    clip = ClipEmbedder()
+    print("开始初始化数据库...")
+
+    await init_pool()
     store = VectorStore()
 
-    # 2) 探测维度
-    text_emb = await llm.embed_text("dimension_probe")
-    if not text_emb:
-        raise RuntimeError("failed to probe text embedding dim (ollama embed_text returned empty)")
-    text_dim = len(text_emb)
+    await store.create_nodes_table()
 
-    img_emb = clip.embed_image_bytes(_dummy_png_bytes())
-    if not img_emb:
-        raise RuntimeError("failed to probe image embedding dim (clip returned empty)")
-    img_dim = len(img_emb)
+    total = await store.count_nodes()
+    print(f"数据库初始化完成，当前 nodes 表记录数：{total}")
 
-    logger.info(f"detected dims: text_dim={text_dim}, image_dim={img_dim}")
-
-    # 3) 连接DB并建表
-    await store.connect()
-    store.detect_dims(text_dim=text_dim, image_dim=img_dim)
-
-    drop = os.getenv("DB_DROP_EXISTING", "1").strip() in ("1", "true", "True", "yes", "YES")
-    await store.create_tables(drop_existing=drop)
-
-    await store.close()
-    logger.info("init_db done")
-
-
-def _dummy_png_bytes() -> bytes:
-    """
-    生成一个 1x1 PNG 的 bytes，用于 CLIP 维度探测。
-    """
-    from PIL import Image
-    import io
-
-    img = Image.new("RGB", (224, 224), color=(255, 255, 255))
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    return buf.getvalue()
+    await close_pool()
+    print("数据库连接已关闭")
 
 
 if __name__ == "__main__":
